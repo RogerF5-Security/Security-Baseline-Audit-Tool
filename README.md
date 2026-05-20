@@ -22,8 +22,15 @@ Python 3.10 o superior.
 Dependencias Python recomendadas:
 
 ```bash
-python -m pip install aiohttp cryptography paramiko
+sudo apt update
+sudo apt install -y python3-venv nmap
+
+python3 -m venv .venv
+source .venv/bin/activate
+
+python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
+
 ```
 
 Dependencias externas recomendadas:
