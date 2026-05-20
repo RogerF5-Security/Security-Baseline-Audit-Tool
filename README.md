@@ -23,6 +23,7 @@ Dependencias Python recomendadas:
 
 ```bash
 python -m pip install aiohttp cryptography paramiko
+python -m pip install -r requirements.txt
 ```
 
 Dependencias externas recomendadas:
