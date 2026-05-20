@@ -24,6 +24,7 @@ import socket
 import ssl
 import sys
 import time
+import uuid
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,6 +44,8 @@ except Exception:  # pragma: no cover - optional dependency
 
 DEFAULT_TCP_PORTS = [21, 22, 23, 25, 80, 139, 443, 445, 1433, 3306, 3389, 8080, 8443]
 DEFAULT_UDP_PORTS = [123, 161, 623]
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+SOFT_REDIRECT_THRESHOLD = 3
 
 TCP_SERVICES = {
     21: "FTP",
@@ -211,6 +214,21 @@ class WebResource:
     status: int
     size: int
     note: str
+    location: str = ""
+    fingerprint: str = ""
+    suppressed: bool = False
+
+
+@dataclass(slots=True)
+class FuzzRecord:
+    scheme: str
+    port: int
+    route: str
+    url: str
+    observation: HttpObservation
+    size: int
+    location: str
+    signature: str
 
 
 @dataclass(slots=True)
@@ -263,6 +281,7 @@ class TargetReport:
     udp_results: list[PortResult]
     waf: WafResult
     web_resources: list[WebResource]
+    suppressed_web_resources: list[WebResource]
     report_path: Path
 
 
@@ -434,6 +453,40 @@ def short_text(value: str, max_len: int = 260) -> str:
     return compact[: max_len - 3] + "..."
 
 
+def get_header(headers: dict[str, str], name: str) -> str:
+    for key, value in headers.items():
+        if key.lower() == name.lower():
+            return value
+    return ""
+
+
+def http_body_size(observation: HttpObservation) -> int:
+    content_length = get_header(observation.headers, "Content-Length")
+    if content_length.isdigit():
+        return int(content_length)
+    return len(observation.body_sample.encode("utf-8", errors="ignore"))
+
+
+def normalized_redirect_location(location: str) -> str:
+    if not location:
+        return ""
+    split = urlsplit(location)
+    if split.scheme or split.netloc:
+        return urlunsplit((split.scheme.lower(), split.netloc.lower(), split.path or "/", "", ""))
+    path = location.split("?", 1)[0].split("#", 1)[0]
+    return path or location
+
+
+def redirect_signature(scheme: str, port: int, observation: HttpObservation) -> str:
+    location = normalized_redirect_location(get_header(observation.headers, "Location"))
+    size = http_body_size(observation)
+    return f"{scheme}:{port}:{observation.status}:{location}:{size}"
+
+
+def is_probable_auth_redirect(location: str) -> bool:
+    return bool(re.search(r"(login|signin|auth|account|session|sso|oauth)", location, re.IGNORECASE))
+
+
 async def run_command(args: Sequence[str], timeout: int) -> CommandResult:
     command_text = " ".join(args)
     try:
@@ -598,11 +651,13 @@ async def fetch_http(
     url: str,
     headers: dict[str, str] | None = None,
     timeout_hint: float = 0.0,
+    method: str = "GET",
 ) -> HttpObservation:
     started = time.perf_counter()
     try:
         request_timeout = aiohttp.ClientTimeout(total=timeout_hint) if timeout_hint else None
-        async with session.get(
+        async with session.request(
+            method,
             url,
             headers=headers or {},
             allow_redirects=False,
@@ -1135,6 +1190,113 @@ async def evaluate_tls(
     return findings
 
 
+def missing_security_headers(observation: HttpObservation) -> list[str]:
+    headers = observation.headers
+    missing: list[str] = []
+    csp = get_header(headers, "Content-Security-Policy")
+    x_frame = get_header(headers, "X-Frame-Options")
+    if not csp:
+        missing.append("Content-Security-Policy")
+    if not x_frame and "frame-ancestors" not in csp.lower():
+        missing.append("X-Frame-Options o frame-ancestors")
+    if get_header(headers, "X-Content-Type-Options").lower() != "nosniff":
+        missing.append("X-Content-Type-Options: nosniff")
+    if not get_header(headers, "Referrer-Policy"):
+        missing.append("Referrer-Policy")
+    if not get_header(headers, "Permissions-Policy"):
+        missing.append("Permissions-Policy")
+    return missing
+
+
+async def evaluate_http_security_headers(
+    target: str,
+    tcp_results: list[PortResult],
+    waf: WafResult,
+    session: "aiohttp.ClientSession",
+    config: ScanConfig,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    services = web_services_from_results(target, tcp_results, waf)
+    unsafe_methods_seen: set[tuple[str, int]] = set()
+    for scheme, port in services:
+        root_url = build_url(scheme, target, port, "/")
+        observation = await fetch_http(session, root_url, timeout_hint=config.timeout + 1.0)
+        if observation.status == 0:
+            continue
+
+        if scheme == "http":
+            location = get_header(observation.headers, "Location")
+            redirects_to_https = observation.status in REDIRECT_STATUSES and location.lower().startswith("https://")
+            if not redirects_to_https:
+                findings.append(
+                    Finding(
+                        "MEDIUM",
+                        "HTTP no fuerza redireccion a HTTPS",
+                        "HTTP",
+                        str(port),
+                        "El servicio HTTP no redirige de forma clara hacia HTTPS, lo que permite trafico no cifrado o degradacion del canal.",
+                        f"{root_url} respondio HTTP {observation.status}; Location: {location or 'sin cabecera Location'}.",
+                        "Configurar redireccion permanente de HTTP a HTTPS y publicar aplicaciones productivas solo por canales cifrados.",
+                        "HTTP Hardening",
+                    )
+                )
+
+        if scheme == "https":
+            missing = missing_security_headers(observation)
+            if missing:
+                findings.append(
+                    Finding(
+                        "LOW",
+                        "Cabeceras de seguridad HTTP incompletas",
+                        "HTTPS",
+                        str(port),
+                        "Faltan cabeceras defensivas que reducen riesgos de clickjacking, MIME sniffing, fuga de referer o abuso de APIs del navegador.",
+                        f"{root_url} no presenta: {', '.join(missing)}.",
+                        (
+                            "Agregar una politica CSP acorde a la aplicacion, X-Content-Type-Options: nosniff, "
+                            "Referrer-Policy, Permissions-Policy y proteccion anti-frame mediante CSP frame-ancestors o X-Frame-Options."
+                        ),
+                        "HTTP Hardening",
+                    )
+                )
+
+        options = await fetch_http(session, root_url, timeout_hint=config.timeout + 1.0, method="OPTIONS")
+        allow = f"{get_header(options.headers, 'Allow')} {get_header(options.headers, 'Public')}"
+        unsafe_methods = sorted(
+            method for method in {"PUT", "DELETE", "TRACE", "CONNECT"} if re.search(rf"\b{method}\b", allow, re.IGNORECASE)
+        )
+        if unsafe_methods:
+            unsafe_methods_seen.add((scheme, port))
+            findings.append(
+                Finding(
+                    "HIGH",
+                    "Metodos HTTP peligrosos anunciados",
+                    "HTTP/S",
+                    str(port),
+                    "El servicio anuncia metodos HTTP que suelen ser innecesarios y peligrosos en produccion.",
+                    f"OPTIONS {root_url} devolvio Allow/Public: {short_text(allow, 260)}.",
+                    "Deshabilitar PUT, DELETE, TRACE y CONNECT salvo requerimiento explicito controlado. Restringirlos por autenticacion, origen y capa de aplicacion.",
+                    "HTTP Hardening",
+                )
+            )
+
+        trace = await fetch_http(session, root_url, timeout_hint=config.timeout + 1.0, method="TRACE")
+        if (scheme, port) not in unsafe_methods_seen and trace.status in {200, 201, 202}:
+            findings.append(
+                Finding(
+                    "HIGH",
+                    "Metodo HTTP TRACE habilitado",
+                    "HTTP/S",
+                    str(port),
+                    "TRACE habilitado puede exponer cabeceras y facilitar ataques de Cross-Site Tracing en configuraciones vulnerables.",
+                    f"TRACE {root_url} respondio HTTP {trace.status}.",
+                    "Deshabilitar TRACE en el servidor web. En Apache use 'TraceEnable off'; en Nginx bloquear metodos no permitidos.",
+                    "HTTP Hardening",
+                )
+            )
+    return findings
+
+
 async def evaluate_smb(target: str, tcp_results: list[PortResult], config: ScanConfig) -> list[Finding]:
     open_smb_ports = [result.port for result in tcp_results if result.state == "open" and result.port in {139, 445}]
     if not open_smb_ports:
@@ -1375,7 +1537,7 @@ def sensitive_route_finding(url: str, status: int, size: int) -> Optional[Findin
         ("backup", "Recurso de respaldo expuesto", "MEDIUM", "Los respaldos web suelen incluir configuracion o datos internos."),
     ]
     for token, title, severity, impact in sensitive_map:
-        if token in lower and status in {200, 206, 301, 302}:
+        if token in lower and status in {200, 206}:
             return Finding(
                 severity,
                 title,
@@ -1387,7 +1549,7 @@ def sensitive_route_finding(url: str, status: int, size: int) -> Optional[Findin
                 "Fuzzing",
             )
     admin_tokens = ["/admin", "/administrator", "/wp-admin", "/phpmyadmin", "/panel", "/dashboard"]
-    if any(token in lower for token in admin_tokens) and status in {200, 301, 302, 401}:
+    if any(token in lower for token in admin_tokens) and status in {200, 401, 403}:
         return Finding(
             "MEDIUM",
             "Panel administrativo descubierto",
@@ -1429,7 +1591,7 @@ async def attempt_403_bypass(
             test_path = mutate_uri(payload.uri_template, original_path)
         test_url = urlunsplit((split.scheme, split.netloc, test_path, "", ""))
         observation = await fetch_http(session, test_url, headers=test_headers, timeout_hint=config.timeout + 1.0)
-        if observation.status in {200, 204, 206, 301, 302}:
+        if observation.status in {200, 204, 206}:
             return Finding(
                 "CRITICAL",
                 "Bypass 403 exitoso",
@@ -1446,6 +1608,34 @@ async def attempt_403_bypass(
     return None
 
 
+async def collect_soft_redirect_signatures(
+    target: str,
+    services: list[tuple[str, int]],
+    session: "aiohttp.ClientSession",
+    config: ScanConfig,
+) -> set[str]:
+    signatures: set[str] = set()
+    probes: list[tuple[str, int, str]] = []
+    marker = uuid.uuid4().hex[:12]
+    for scheme, port in services:
+        probes.extend(
+            [
+                (scheme, port, f"/__baseline_audit_missing_{marker}"),
+                (scheme, port, f"/__baseline_audit_missing_{marker}.txt"),
+                (scheme, port, f"/__baseline_audit_missing_{marker}/admin"),
+            ]
+        )
+
+    async def probe(scheme: str, port: int, path: str) -> None:
+        url = build_url(scheme, target, port, path)
+        observation = await fetch_http(session, url, timeout_hint=config.timeout + 1.0)
+        if observation.status in REDIRECT_STATUSES:
+            signatures.add(redirect_signature(scheme, port, observation))
+
+    await asyncio.gather(*(probe(scheme, port, path) for scheme, port, path in probes))
+    return signatures
+
+
 async def fuzz_web(
     target: str,
     tcp_results: list[PortResult],
@@ -1454,19 +1644,20 @@ async def fuzz_web(
     payloads: list[BypassPayload],
     session: "aiohttp.ClientSession",
     config: ScanConfig,
-) -> tuple[list[Finding], list[WebResource]]:
+) -> tuple[list[Finding], list[WebResource], list[WebResource]]:
     services = web_services_from_results(target, tcp_results, waf)
     if not services or config.skip_fuzz:
-        return [], []
+        return [], [], []
 
     selected_routes = [normalize_route(route) for route in routes]
     if config.fuzz_limit:
         selected_routes = selected_routes[: config.fuzz_limit]
 
     findings: list[Finding] = []
-    resources: list[WebResource] = []
+    records: list[FuzzRecord] = []
     semaphore = asyncio.Semaphore(config.http_concurrency)
     finding_keys: set[str] = set()
+    soft_redirect_signatures = await collect_soft_redirect_signatures(target, services, session, config)
 
     async def probe_route(scheme: str, port: int, route: str) -> None:
         async with semaphore:
@@ -1474,16 +1665,21 @@ async def fuzz_web(
             observation = await fetch_http(session, url, timeout_hint=config.timeout + 1.0)
             if observation.status == 0:
                 return
-            size = len(observation.body_sample.encode("utf-8", errors="ignore"))
-            if observation.status in {200, 204, 206, 301, 302, 401, 403}:
-                note = "Recurso relevante" if observation.status != 403 else "Forbidden; evaluando bypass"
-                resources.append(WebResource(url=url, status=observation.status, size=size, note=note))
-            route_finding = sensitive_route_finding(url, observation.status, size)
-            if route_finding:
-                key = f"{route_finding.title}:{url}:{observation.status}"
-                if key not in finding_keys:
-                    finding_keys.add(key)
-                    findings.append(route_finding)
+            size = http_body_size(observation)
+            location = get_header(observation.headers, "Location")
+            signature = redirect_signature(scheme, port, observation) if observation.status in REDIRECT_STATUSES else ""
+            records.append(
+                FuzzRecord(
+                    scheme=scheme,
+                    port=port,
+                    route=route,
+                    url=url,
+                    observation=observation,
+                    size=size,
+                    location=location,
+                    signature=signature,
+                )
+            )
             if observation.status == 403:
                 bypass = await attempt_403_bypass(session, url, route, payloads, config)
                 if bypass:
@@ -1494,8 +1690,71 @@ async def fuzz_web(
 
     tasks = [probe_route(scheme, port, route) for scheme, port in services for route in selected_routes]
     await asyncio.gather(*tasks)
+
+    redirect_counts: dict[str, int] = {}
+    for record in records:
+        if record.signature:
+            redirect_counts[record.signature] = redirect_counts.get(record.signature, 0) + 1
+
+    noisy_redirects = {
+        signature
+        for signature, count in redirect_counts.items()
+        if count >= SOFT_REDIRECT_THRESHOLD
+    } | soft_redirect_signatures
+
+    resources: list[WebResource] = []
+    suppressed: list[WebResource] = []
+    for record in records:
+        observation = record.observation
+        if observation.status in REDIRECT_STATUSES and record.signature in noisy_redirects:
+            location = normalized_redirect_location(record.location)
+            note = "Redireccion repetitiva filtrada"
+            if is_probable_auth_redirect(location):
+                note = "Redireccion comun a login filtrada"
+            suppressed.append(
+                WebResource(
+                    url=record.url,
+                    status=observation.status,
+                    size=record.size,
+                    note=note,
+                    location=location,
+                    fingerprint=record.signature,
+                    suppressed=True,
+                )
+            )
+            continue
+
+        if observation.status in {200, 204, 206, 301, 302, 303, 307, 308, 401, 403}:
+            if observation.status == 403:
+                note = "Forbidden; bypass evaluado"
+            elif observation.status in REDIRECT_STATUSES:
+                location = normalized_redirect_location(record.location)
+                note = f"Redireccion unica a {location or 'destino no informado'}"
+            elif observation.status == 401:
+                note = "Autenticacion requerida"
+            else:
+                note = "Recurso accesible"
+            resources.append(
+                WebResource(
+                    url=record.url,
+                    status=observation.status,
+                    size=record.size,
+                    note=note,
+                    location=normalized_redirect_location(record.location),
+                    fingerprint=record.signature,
+                )
+            )
+
+        route_finding = sensitive_route_finding(record.url, observation.status, record.size)
+        if route_finding:
+            key = f"{route_finding.title}:{record.url}:{observation.status}"
+            if key not in finding_keys:
+                finding_keys.add(key)
+                findings.append(route_finding)
+
     resources.sort(key=lambda item: (item.status, item.url))
-    return findings, resources[:200]
+    suppressed.sort(key=lambda item: (item.status, item.fingerprint, item.url))
+    return findings, resources[:200], suppressed[:200]
 
 
 def dedupe_findings(findings: Iterable[Finding]) -> list[Finding]:
@@ -1593,25 +1852,157 @@ def render_waf_summary(waf: WafResult) -> str:
     )
 
 
-def render_web_resources(resources: list[WebResource]) -> str:
+def render_web_resources(resources: list[WebResource], suppressed: list[WebResource]) -> str:
     if not resources:
-        return "<p class='muted'>No se registraron recursos web relevantes durante el fuzzing.</p>"
+        base = "<p class='muted'>No se registraron recursos web relevantes durante el fuzzing.</p>"
+    else:
+        rows = []
+        for resource in resources[:80]:
+            destination = resource.location or "-"
+            rows.append(
+                "<tr>"
+                f"<td>{html.escape(str(resource.status))}</td>"
+                f"<td><code>{html.escape(resource.url)}</code></td>"
+                f"<td>{html.escape(destination)}</td>"
+                f"<td>{resource.size}</td>"
+                f"<td>{html.escape(resource.note)}</td>"
+                "</tr>"
+            )
+        base = (
+            "<div class='table-wrap compact'><table>"
+            "<thead><tr><th>HTTP</th><th>URL</th><th>Destino</th><th>Bytes</th><th>Nota</th></tr></thead>"
+            "<tbody>"
+            + "\n".join(rows)
+            + "</tbody></table></div>"
+        )
+    if not suppressed:
+        return base
+
+    grouped: dict[str, tuple[int, WebResource]] = {}
+    for resource in suppressed:
+        fingerprint = resource.fingerprint or f"{resource.status}:{resource.location}:{resource.size}"
+        count, sample = grouped.get(fingerprint, (0, resource))
+        grouped[fingerprint] = (count + 1, sample)
+
     rows = []
-    for resource in resources[:80]:
+    for _, (count, sample) in sorted(grouped.items(), key=lambda item: (-item[1][0], item[1][1].location))[:12]:
         rows.append(
             "<tr>"
-            f"<td>{html.escape(str(resource.status))}</td>"
-            f"<td><code>{html.escape(resource.url)}</code></td>"
-            f"<td>{resource.size}</td>"
-            f"<td>{html.escape(resource.note)}</td>"
+            f"<td>{count}</td>"
+            f"<td>{html.escape(str(sample.status))}</td>"
+            f"<td>{html.escape(sample.location or '-')}</td>"
+            f"<td>{sample.size}</td>"
+            f"<td><code>{html.escape(sample.url)}</code></td>"
+            f"<td>{html.escape(sample.note)}</td>"
+            "</tr>"
+        )
+    noise = (
+        "<details class='noise-panel'>"
+        f"<summary>{len(suppressed)} redirecciones repetitivas filtradas del reporte principal</summary>"
+        "<p class='muted'>Se agruparon respuestas con el mismo codigo HTTP, destino, tamano y huella de cuerpo. Esto evita falsos positivos cuando el sitio redirige rutas inexistentes al login.</p>"
+        "<div class='table-wrap compact'><table>"
+        "<thead><tr><th>Coincidencias</th><th>HTTP</th><th>Destino</th><th>Bytes</th><th>Ejemplo</th><th>Clasificacion</th></tr></thead>"
+        "<tbody>"
+        + "\n".join(rows)
+        + "</tbody></table></div></details>"
+    )
+    return base + noise
+
+
+def category_counts(findings: list[Finding]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for finding in findings:
+        counts[finding.category] = counts.get(finding.category, 0) + 1
+    return dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+
+
+def executive_narrative(report: TargetReport) -> str:
+    blockers = [finding for finding in report.findings if finding.severity in {"CRITICAL", "HIGH"}]
+    if report.verdict.startswith("PASSED"):
+        return (
+            "El objetivo cumple la linea base evaluada para exposicion publica. No se detectaron hallazgos "
+            "criticos o altos y el puntaje residual se mantiene dentro del umbral de aprobacion."
+        )
+    if blockers:
+        top = ", ".join(finding.title for finding in blockers[:3])
+        return (
+            "El objetivo no debe publicarse hasta remediar los hallazgos bloqueantes. "
+            f"Los principales riesgos detectados son: {top}."
+        )
+    return (
+        "El objetivo no alcanza el puntaje minimo de aprobacion. Aunque no hay hallazgos criticos o altos, "
+        "la acumulacion de desviaciones requiere remediacion antes de produccion."
+    )
+
+
+def render_executive_summary(report: TargetReport) -> str:
+    counts = severity_counts(report.findings)
+    blockers = counts["CRITICAL"] + counts["HIGH"]
+    return (
+        "<section class='executive'>"
+        "<h2>Resumen Ejecutivo</h2>"
+        f"<p>{html.escape(executive_narrative(report))}</p>"
+        "<div class='decision-grid'>"
+        f"<div><span class='label'>Decision</span><strong>{html.escape(report.verdict)}</strong></div>"
+        f"<div><span class='label'>Score</span><strong>{report.score}/100</strong></div>"
+        f"<div><span class='label'>Hallazgos bloqueantes</span><strong>{blockers}</strong></div>"
+        f"<div><span class='label'>Ruido web filtrado</span><strong>{len(report.suppressed_web_resources)}</strong></div>"
+        "</div>"
+        "</section>"
+    )
+
+
+def render_control_coverage(report: TargetReport) -> str:
+    categories = category_counts(report.findings)
+    rows = []
+    controls = [
+        ("Reconocimiento", "WAF, proxy inverso y fugas de banners"),
+        ("Superficie", "Puertos TCP/UDP criticos expuestos"),
+        ("Criptografia", "TLS, certificados, HSTS y cipher suites"),
+        ("HTTP Hardening", "Redireccion HTTPS, cabeceras y metodos HTTP"),
+        ("SMB", "Dialectos SMB, firmado y acceso anonimo"),
+        ("SSH", "Banner y metodos de autenticacion"),
+        ("RDP", "NLA y cifrado RDP"),
+        ("Fuzzing", "Recursos ocultos y bypass 403"),
+    ]
+    for category, description in controls:
+        count = categories.get(category, 0)
+        status = "Con hallazgos" if count else "Sin hallazgos penalizables"
+        cls = "warn" if count else "pass"
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(category)}</td>"
+            f"<td>{html.escape(description)}</td>"
+            f"<td><span class='control {cls}'>{html.escape(status)}</span></td>"
+            f"<td>{count}</td>"
             "</tr>"
         )
     return (
+        "<section>"
+        "<h2>Cobertura de Controles</h2>"
         "<div class='table-wrap compact'><table>"
-        "<thead><tr><th>HTTP</th><th>URL</th><th>Bytes</th><th>Nota</th></tr></thead>"
+        "<thead><tr><th>Control</th><th>Validacion</th><th>Estado</th><th>Hallazgos</th></tr></thead>"
         "<tbody>"
         + "\n".join(rows)
         + "</tbody></table></div>"
+        "</section>"
+    )
+
+
+def render_scope_details(report: TargetReport) -> str:
+    tcp_ports = ", ".join(str(result.port) for result in report.tcp_results if result.state == "open") or "Ninguno"
+    udp_ports = ", ".join(str(result.port) for result in report.udp_results if result.state == "open") or "Ninguno"
+    web_count = len(report.web_resources)
+    return (
+        "<section>"
+        "<h2>Alcance Tecnico Ejecutado</h2>"
+        "<div class='summary-grid scope-grid'>"
+        f"<div><span class='label'>Objetivo</span><strong>{html.escape(report.target)}</strong></div>"
+        f"<div><span class='label'>TCP abiertos</span><strong>{html.escape(tcp_ports)}</strong></div>"
+        f"<div><span class='label'>UDP confirmados</span><strong>{html.escape(udp_ports)}</strong></div>"
+        f"<div><span class='label'>Recursos web relevantes</span><strong>{web_count}</strong></div>"
+        "</div>"
+        "</section>"
     )
 
 
@@ -1651,12 +2042,18 @@ def write_html_report(report: TargetReport) -> None:
     .verdict .label { color: #e5e7eb; font-size: 14px; text-transform: uppercase; letter-spacing: .08em; }
     main { padding: 28px 42px 42px; max-width: 1280px; margin: 0 auto; }
     section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 22px; margin-bottom: 20px; box-shadow: 0 8px 22px rgba(17,24,39,.05); }
+    .executive { border-left: 6px solid #334155; }
+    .executive p { max-width: 980px; margin: 0 0 18px; color: #344054; font-size: 15px; }
     .metrics { display: grid; grid-template-columns: repeat(5, minmax(130px, 1fr)); gap: 12px; margin-top: 22px; }
     .metric { background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.14); border-radius: 8px; padding: 14px; }
     .metric span { display: block; color: #cbd5e1; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
     .metric strong { display: block; margin-top: 5px; color: #fff; font-size: 22px; }
-    .summary-grid { display: grid; grid-template-columns: repeat(3, minmax(180px, 1fr)); gap: 14px; margin-bottom: 14px; }
+    .summary-grid, .decision-grid { display: grid; grid-template-columns: repeat(3, minmax(180px, 1fr)); gap: 14px; margin-bottom: 14px; }
     .summary-grid > div { border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+    .decision-grid { grid-template-columns: repeat(4, minmax(150px, 1fr)); }
+    .decision-grid > div { border: 1px solid var(--line); border-radius: 8px; padding: 14px; background: #f8fafc; }
+    .decision-grid strong, .summary-grid strong { overflow-wrap: anywhere; }
+    .scope-grid { grid-template-columns: repeat(4, minmax(150px, 1fr)); }
     .label { display: block; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; margin-bottom: 4px; }
     .ports { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; }
     .ports li { display: flex; justify-content: space-between; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
@@ -1683,12 +2080,17 @@ def write_html_report(report: TargetReport) -> None:
     .recommendations { margin: 0; padding-left: 22px; }
     .recommendations li { margin: 0 0 12px; }
     .evidence-list { margin: 8px 0 0; padding-left: 20px; color: #344054; }
+    .control { display: inline-block; border-radius: 999px; padding: 4px 9px; font-size: 12px; font-weight: 800; white-space: nowrap; }
+    .control.pass { color: #116149; background: #dff3ea; }
+    .control.warn { color: #8a4b10; background: #fff1cc; }
+    .noise-panel { margin-top: 14px; border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; background: #f8fafc; }
+    .noise-panel summary { cursor: pointer; font-weight: 800; color: #334155; }
     .muted { color: var(--muted); }
     .ok-text { color: var(--good); font-weight: 700; }
     footer { max-width: 1280px; margin: 0 auto 34px; padding: 0 42px; color: #475569; font-size: 13px; }
     @media (max-width: 820px) {
       header, main, footer { padding-left: 18px; padding-right: 18px; }
-      .metrics, .summary-grid { grid-template-columns: 1fr; }
+      .metrics, .summary-grid, .decision-grid, .scope-grid { grid-template-columns: 1fr; }
       .verdict { text-align: left; width: 100%; }
     }
     """
@@ -1740,19 +2142,22 @@ def write_html_report(report: TargetReport) -> None:
     </div>
   </header>
   <main>
+    {render_executive_summary(report)}
+    {render_scope_details(report)}
     <section>
       <h2>Resumen de Superficie</h2>
       {render_waf_summary(report.waf)}
       <h3>Puertos TCP/UDP detectados</h3>
       {render_port_list([*report.tcp_results, *report.udp_results])}
     </section>
+    {render_control_coverage(report)}
     <section>
       <h2>Desglose Tecnico de Hallazgos</h2>
       {render_findings_table(report.findings)}
     </section>
     <section>
       <h2>Recursos Web Relevantes</h2>
-      {render_web_resources(report.web_resources)}
+      {render_web_resources(report.web_resources, report.suppressed_web_resources)}
     </section>
     <section>
       <h2>Plan de Accion y Recomendaciones</h2>
@@ -1800,10 +2205,19 @@ async def audit_target(
         findings.extend(surface_findings(tcp_results, udp_results))
         findings.extend(findings_from_waf(waf))
         findings.extend(await evaluate_tls(target, tcp_results, session, config))
+        findings.extend(await evaluate_http_security_headers(target, tcp_results, waf, session, config))
         findings.extend(await evaluate_smb(target, tcp_results, config))
         findings.extend(await evaluate_ssh(target, tcp_results, config))
         findings.extend(await evaluate_rdp(target, tcp_results, config))
-        fuzz_findings, web_resources = await fuzz_web(target, tcp_results, waf, routes, payloads, session, config)
+        fuzz_findings, web_resources, suppressed_web_resources = await fuzz_web(
+            target,
+            tcp_results,
+            waf,
+            routes,
+            payloads,
+            session,
+            config,
+        )
         findings.extend(fuzz_findings)
 
     findings = dedupe_findings(findings)
@@ -1822,6 +2236,7 @@ async def audit_target(
         udp_results=udp_results,
         waf=waf,
         web_resources=web_resources,
+        suppressed_web_resources=suppressed_web_resources,
         report_path=report_path,
     )
     write_html_report(report)
